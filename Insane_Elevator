@@ -1,0 +1,1710 @@
+--[[
+  Insane Elevator! — Toolkit
+  1) ESP NPC ที่ทำดาเมจได้ (ประเมินคะแนนจากสัญญาณ ใช้ได้ทุกชั้น/ด่าน)
+  2) สว่างตลอด (กลับมาตรฐานเกม ไม่ให้มืด)
+  3) จับ NPC: แตะที่ NPC เพื่อจับ แล้วขยับ/วาง/ล็อกตำแหน่งได้
+  4) ปรับ WalkSpeed / Jump
+  ข้อมูลที่ใช้ยืนยันจากดัมพ์เกม: แต่ละชั้นถูกโหลดเป็นโมเดลใน Workspace (เช่น "Robot" ที่มี NPC "Animatronic"),
+  ล็อบบี้อยู่ไกลที่พิกัด ~(-1930,-397,945) จึงกรองออกได้
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+
+local LP = Players.LocalPlayer
+local env = (getgenv and getgenv()) or _G
+
+if env.__IE_TOOLKIT_CLEANUP then
+    pcall(env.__IE_TOOLKIT_CLEANUP)
+    env.__IE_TOOLKIT_CLEANUP = nil
+end
+
+local cleanup -- forward declare
+local alive = true
+local conns = {}
+local function keep(c)
+    conns[#conns + 1] = c
+    return c
+end
+
+------------------------------------------------------------------
+-- SETTINGS
+------------------------------------------------------------------
+local SETTINGS_FILE = "IE_Toolkit.json"
+
+local DEFAULTS = {
+    ESP = true,
+    ESPHighlight = true,
+    ESPLabel = true,
+    Sensitivity = 4,
+    ESPRange = 500,
+    HideLobby = true,
+    Hazards = false,
+    Light = true,
+    LightPct = 35,
+    NoFog = true,
+    Grab = false,
+    GrabDist = 14,
+    GrabRange = 150,
+    GrabTapPlace = true,
+    GrabFreezeAI = true,
+    SpeedOn = false,
+    WalkSpeed = 24,
+    JumpOn = false,
+    JumpPower = 75,
+}
+-- สวิตช์เหล่านี้เริ่ม OFF ทุกครั้ง (ไม่บันทึก)
+local VOLATILE = { Grab = true, SpeedOn = true, JumpOn = true, Hazards = true }
+
+local CFG = {}
+for k, v in pairs(DEFAULTS) do
+    CFG[k] = v
+end
+pcall(function()
+    if isfile and readfile and isfile(SETTINGS_FILE) then
+        local data = HttpService:JSONDecode(readfile(SETTINGS_FILE))
+        for k, v in pairs(data) do
+            if DEFAULTS[k] ~= nil and not VOLATILE[k] and type(v) == type(DEFAULTS[k]) then
+                CFG[k] = v
+            end
+        end
+    end
+end)
+
+local saveQueued = false
+local function saveNow()
+    saveQueued = false
+    pcall(function()
+        if writefile then
+            local data = {}
+            for k, v in pairs(CFG) do
+                if not VOLATILE[k] then
+                    data[k] = v
+                end
+            end
+            writefile(SETTINGS_FILE, HttpService:JSONEncode(data))
+        end
+    end)
+end
+local function queueSave()
+    if saveQueued then
+        return
+    end
+    saveQueued = true
+    task.delay(1.2, saveNow)
+end
+
+------------------------------------------------------------------
+-- HELPERS
+------------------------------------------------------------------
+local function matchAny(s, list)
+    for _, w in ipairs(list) do
+        if string.find(s, w, 1, true) then
+            return w
+        end
+    end
+    return nil
+end
+
+local function isPlayerChar(m)
+    return Players:GetPlayerFromCharacter(m) ~= nil
+end
+
+local function rootOf(inst)
+    if inst:IsA("BasePart") then
+        return inst
+    end
+    local hum = inst:FindFirstChildOfClass("Humanoid")
+    if hum and hum.RootPart then
+        return hum.RootPart
+    end
+    return inst:FindFirstChild("HumanoidRootPart") or inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function myParts()
+    local char = LP.Character
+    if not char then
+        return nil, nil, nil
+    end
+    return char, char:FindFirstChildOfClass("Humanoid"), char:FindFirstChild("HumanoidRootPart")
+end
+
+-- ล็อบบี้ (จากดัมพ์: อยู่ไกลที่ ~(-1930,-397,945)) คำนวณจากโฟลเดอร์ Workspace.Lobby ถ้ามี
+local lobbyMin = Vector3.new(-2090, -460, 790)
+local lobbyMax = Vector3.new(-1780, -330, 1100)
+pcall(function()
+    local lobby = workspace:FindFirstChild("Lobby")
+    if lobby then
+        local mn, mx = nil, nil
+        for _, d in ipairs(lobby:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local p = d.Position
+                if mn then
+                    mn = Vector3.new(math.min(mn.X, p.X), math.min(mn.Y, p.Y), math.min(mn.Z, p.Z))
+                    mx = Vector3.new(math.max(mx.X, p.X), math.max(mx.Y, p.Y), math.max(mx.Z, p.Z))
+                else
+                    mn, mx = p, p
+                end
+            end
+        end
+        if mn then
+            lobbyMin = mn - Vector3.new(60, 40, 60)
+            lobbyMax = mx + Vector3.new(60, 40, 60)
+        end
+    end
+end)
+local function inLobby(p)
+    return p.X >= lobbyMin.X and p.X <= lobbyMax.X and p.Y >= lobbyMin.Y and p.Y <= lobbyMax.Y and p.Z >= lobbyMin.Z and p.Z <= lobbyMax.Z
+end
+
+------------------------------------------------------------------
+-- UI parent + ESP folder
+------------------------------------------------------------------
+local function pickParent()
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then
+            return h
+        end
+    end
+    local ok2 = pcall(function()
+        return CoreGui.Name
+    end)
+    if ok2 then
+        return CoreGui
+    end
+    return LP:WaitForChild("PlayerGui")
+end
+local guiParent = pickParent()
+
+local espFolder = Instance.new("Folder")
+espFolder.Name = "IE_ESP"
+pcall(function()
+    espFolder.Parent = guiParent
+end)
+if not espFolder.Parent then
+    espFolder.Parent = LP:WaitForChild("PlayerGui")
+end
+
+------------------------------------------------------------------
+-- ESP: ตรวจจับ NPC ที่ทำดาเมจได้ (ประเมินคะแนนจากสัญญาณ)
+------------------------------------------------------------------
+local NAME_WORDS = {
+    "killer", "monster", "enemy", "npc", "zombie", "ghost", "demon", "clown", "animatronic", "robot",
+    "spider", "creature", "hunter", "chaser", "entity", "boss", "slender", "jeff", "scary", "evil",
+    "mimic", "stalker", "beast", "alien", "skeleton", "reaper", "wraith", "phantom", "nightmare",
+    "scp", "siren", "shadow", "freddy", "foxy", "bonnie", "chica", "ogre", "troll", "witch", "vampire",
+}
+local DMG_WORDS = { "damage", "dmg", "hurt", "harm", "attackdamage", "hitdamage", "touchdamage", "killdamage" }
+local HAZARD_WORDS = {
+    "kill", "lava", "damage", "hurt", "spike", "laser", "trap", "acid", "poison", "saw", "blade",
+    "burn", "zap", "electric", "shock", "death", "deadly",
+}
+
+local tracked = {} -- [inst] = rec
+local needEval = true
+local HL_MAX = 25
+
+local function destroyEsp(rec)
+    local esp = rec.esp
+    rec.esp = nil
+    if esp then
+        pcall(function()
+            esp.hl:Destroy()
+        end)
+        pcall(function()
+            esp.bb:Destroy()
+        end)
+    end
+end
+
+local function untrack(inst)
+    local rec = tracked[inst]
+    tracked[inst] = nil
+    if rec then
+        destroyEsp(rec)
+        if rec.conn then
+            pcall(function()
+                rec.conn:Disconnect()
+            end)
+        end
+    end
+end
+
+local function track(inst, reason)
+    if not inst or tracked[inst] or not inst.Parent then
+        return
+    end
+    if inst == workspace or inst:IsA("Terrain") then
+        return
+    end
+    if inst:IsA("Model") and (isPlayerChar(inst) or inst == LP.Character) then
+        return
+    end
+    local rec = { inst = inst, reason = reason, tags = {}, moved = 0, lastPos = nil }
+    tracked[inst] = rec
+    rec.conn = inst.AncestryChanged:Connect(function(_, parent)
+        if not parent then
+            untrack(inst)
+        end
+    end)
+end
+
+local function consider(inst)
+    if inst:IsA("Humanoid") then
+        local m = inst.Parent
+        if m and m:IsA("Model") then
+            track(m, "HUM")
+        end
+    elseif inst:IsA("AnimationController") then
+        local m = inst.Parent
+        if m and m:IsA("Model") then
+            track(m, "ANM")
+        end
+    elseif inst:IsA("Model") then
+        if matchAny(string.lower(inst.Name), NAME_WORDS) then
+            -- ข้ามโมเดลขนาดใหญ่ (มักเป็นตัวแมพของชั้น ไม่ใช่ตัว NPC)
+            local okS, size = pcall(function()
+                return inst:GetExtentsSize()
+            end)
+            if okS and size and math.max(size.X, size.Y, size.Z) <= 45 and size.Magnitude > 0.5 then
+                track(inst, "KEY")
+            end
+        end
+    elseif CFG.Hazards and inst:IsA("TouchTransmitter") then
+        local part = inst.Parent
+        if part and part:IsA("BasePart") then
+            local par = part.Parent
+            local ln = string.lower(part.Name)
+            local lp = par and string.lower(par.Name) or ""
+            if matchAny(ln, HAZARD_WORDS) or matchAny(lp, HAZARD_WORDS) then
+                track(part, "HAZ")
+            end
+        end
+    end
+end
+
+local scanning = false
+local function rescanAll()
+    if scanning then
+        return
+    end
+    scanning = true
+    task.spawn(function()
+        local n = 0
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if not alive then
+                break
+            end
+            pcall(consider, d)
+            n = n + 1
+            if n % 400 == 0 then
+                task.wait()
+            end
+        end
+        scanning = false
+        needEval = true
+    end)
+end
+
+local function hasDmgSignal(inst, hum, root)
+    local function attrHit(o)
+        if not o then
+            return false
+        end
+        for k in pairs(o:GetAttributes()) do
+            if matchAny(string.lower(k), DMG_WORDS) then
+                return true
+            end
+        end
+        return false
+    end
+    if attrHit(inst) or attrHit(hum) or attrHit(root) then
+        return true
+    end
+    for _, c in ipairs(inst:GetChildren()) do
+        if (c:IsA("NumberValue") or c:IsA("IntValue")) and matchAny(string.lower(c.Name), DMG_WORDS) then
+            return true
+        end
+    end
+    return false
+end
+
+local function ensureEsp(rec, root)
+    local esp = rec.esp
+    if esp and esp.hl.Parent and esp.bb.Parent then
+        if esp.bb.Adornee ~= root then
+            esp.bb.Adornee = root
+        end
+        return esp
+    end
+    if esp then
+        destroyEsp(rec)
+    end
+    local height = 6
+    pcall(function()
+        if rec.inst:IsA("Model") then
+            height = rec.inst:GetExtentsSize().Y
+        else
+            height = rec.inst.Size.Y
+        end
+    end)
+    local hl = Instance.new("Highlight")
+    hl.FillTransparency = 0.7
+    hl.OutlineTransparency = 0
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Adornee = rec.inst
+    hl.Parent = espFolder
+    local bb = Instance.new("BillboardGui")
+    bb.Size = UDim2.fromOffset(200, 44)
+    bb.AlwaysOnTop = true
+    bb.StudsOffsetWorldSpace = Vector3.new(0, height / 2 + 2, 0)
+    bb.Adornee = root
+    bb.Parent = espFolder
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.fromScale(1, 1)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 13
+    lbl.TextStrokeTransparency = 0.3
+    lbl.TextColor3 = Color3.new(1, 1, 1)
+    lbl.Parent = bb
+    rec.esp = { hl = hl, bb = bb, lbl = lbl }
+    return rec.esp
+end
+
+-- คืนค่า entry ถ้าเข้าเกณฑ์แสดง ESP
+local function scoreRec(rec, myPos)
+    local inst = rec.inst
+    if not inst.Parent then
+        return nil
+    end
+    local isModel = inst:IsA("Model")
+    if isModel and (isPlayerChar(inst) or inst == LP.Character) then
+        return nil
+    end
+    local root = rootOf(inst)
+    if not root or not root.Parent then
+        return nil
+    end
+    local pos = root.Position
+    if CFG.HideLobby and inLobby(pos) then
+        return nil
+    end
+    local dist = myPos and (pos - myPos).Magnitude or 0
+    if dist > CFG.ESPRange then
+        return nil
+    end
+
+    local score, tags = 0, {}
+    if rec.reason == "HAZ" then
+        if not CFG.Hazards then
+            return nil
+        end
+        score = 5
+        tags[#tags + 1] = "HAZ"
+    else
+        local hum = isModel and inst:FindFirstChildOfClass("Humanoid") or nil
+        if hum then
+            if hum.Health <= 0 then
+                return nil
+            end
+            score = score + 4
+            tags[#tags + 1] = "HUM"
+            if hum.Name ~= "Humanoid" then
+                score = score + 2
+                tags[#tags + 1] = "NPC"
+            end
+        elseif isModel and inst:FindFirstChildOfClass("AnimationController") then
+            score = score + 3
+            tags[#tags + 1] = "ANM"
+        end
+        if matchAny(string.lower(inst.Name), NAME_WORDS) then
+            score = score + 3
+            tags[#tags + 1] = "KEY"
+        end
+        if hasDmgSignal(inst, hum, root) then
+            score = score + 3
+            tags[#tags + 1] = "DMG"
+        end
+        if inst:FindFirstChildWhichIsA("TouchTransmitter", true) then
+            score = score + 2
+            tags[#tags + 1] = "TCH"
+        end
+        if rec.lastPos then
+            rec.moved = rec.moved * 0.7 + (pos - rec.lastPos).Magnitude
+        end
+        rec.lastPos = pos
+        if rec.moved > 1.2 then
+            score = score + 2
+            tags[#tags + 1] = "MOV"
+        end
+    end
+    if score < CFG.Sensitivity then
+        return nil
+    end
+    return { rec = rec, root = root, dist = dist, score = score, tags = tags }
+end
+
+local espState = { count = 0, nearestName = nil, nearestDist = nil }
+
+local function clearAllEsp()
+    for _, rec in pairs(tracked) do
+        destroyEsp(rec)
+    end
+    espState.count, espState.nearestName, espState.nearestDist = 0, nil, nil
+end
+
+local function evaluateAll()
+    if not CFG.ESP then
+        clearAllEsp()
+        return
+    end
+    local _, _, hrp = myParts()
+    local myPos = hrp and hrp.Position or nil
+    local entries, shown = {}, {}
+    for _, rec in pairs(tracked) do
+        local ok, e = pcall(scoreRec, rec, myPos)
+        if ok and e then
+            entries[#entries + 1] = e
+            shown[rec] = true
+        end
+    end
+    for _, rec in pairs(tracked) do
+        if not shown[rec] then
+            destroyEsp(rec)
+        end
+    end
+    table.sort(entries, function(a, b)
+        return a.dist < b.dist
+    end)
+    for i, e in ipairs(entries) do
+        local rec = e.rec
+        local esp = ensureEsp(rec, e.root)
+        local col
+        if e.score >= 8 then
+            col = Color3.fromRGB(255, 70, 60)
+        elseif e.score >= 6 then
+            col = Color3.fromRGB(255, 150, 40)
+        else
+            col = Color3.fromRGB(255, 225, 70)
+        end
+        esp.hl.OutlineColor = col
+        esp.hl.FillColor = col
+        esp.hl.Enabled = CFG.ESPHighlight and i <= HL_MAX
+        esp.bb.Enabled = CFG.ESPLabel
+        esp.lbl.TextColor3 = col
+        esp.lbl.Text = string.format("%s  %dm\n%s", rec.inst.Name, math.floor(e.dist + 0.5), table.concat(e.tags, " "))
+    end
+    espState.count = #entries
+    if entries[1] then
+        espState.nearestName = entries[1].rec.inst.Name
+        espState.nearestDist = entries[1].dist
+    else
+        espState.nearestName, espState.nearestDist = nil, nil
+    end
+end
+
+-- รายงานสแกน (ส่งให้ผู้พัฒนาสคริปต์ปรับแต่งให้ตรงเกม)
+local function buildReport()
+    local out = {}
+    local function add(s)
+        out[#out + 1] = s
+    end
+    add("== Insane Elevator ESP report ==")
+    add("PlaceId " .. tostring(game.PlaceId) .. " | " .. os.date("%Y-%m-%d %H:%M:%S"))
+    local _, _, hrp = myParts()
+    local myPos = hrp and hrp.Position or Vector3.new()
+    add(string.format("My pos: %.0f, %.0f, %.0f | sensitivity %d | lobbyFilter %s", myPos.X, myPos.Y, myPos.Z, CFG.Sensitivity, tostring(CFG.HideLobby)))
+    add("")
+    add("-- Tracked candidates --")
+    local list = {}
+    for _, rec in pairs(tracked) do
+        list[#list + 1] = rec
+    end
+    table.sort(list, function(a, b)
+        return a.inst.Name < b.inst.Name
+    end)
+    for _, rec in ipairs(list) do
+        local inst = rec.inst
+        local root = rootOf(inst)
+        local line = string.format("%s [%s] reason=%s", inst:GetFullName(), inst.ClassName, rec.reason)
+        if root then
+            local p = root.Position
+            line = line .. string.format(" pos=%.0f,%.0f,%.0f dist=%.0f anchored=%s lobby=%s", p.X, p.Y, p.Z, (p - myPos).Magnitude, tostring(root.Anchored), tostring(inLobby(p)))
+        end
+        add(line)
+        if inst:IsA("Model") then
+            local hum = inst:FindFirstChildOfClass("Humanoid")
+            if hum then
+                add(string.format("   Humanoid '%s' health=%.0f/%.0f walk=%.1f", hum.Name, hum.Health, hum.MaxHealth, hum.WalkSpeed))
+            end
+            local attrs = {}
+            for k, v in pairs(inst:GetAttributes()) do
+                attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
+            end
+            if #attrs > 0 then
+                add("   attrs: " .. table.concat(attrs, ", "))
+            end
+            local counts = {}
+            for _, d in ipairs(inst:GetDescendants()) do
+                counts[d.ClassName] = (counts[d.ClassName] or 0) + 1
+            end
+            local parts = {}
+            for k, v in pairs(counts) do
+                parts[#parts + 1] = k .. "x" .. v
+            end
+            table.sort(parts)
+            add("   contains: " .. table.concat(parts, " "))
+        end
+    end
+    add("")
+    add("-- Workspace top-level (non-player) --")
+    for _, c in ipairs(workspace:GetChildren()) do
+        if not (c:IsA("Model") and isPlayerChar(c)) and not c:IsA("Camera") and not c:IsA("Terrain") then
+            add(string.format("%s [%s] children=%d", c.Name, c.ClassName, #c:GetChildren()))
+        end
+    end
+    add("")
+    add("-- Lighting --")
+    add(string.format("Brightness=%.2f Ambient=%s Outdoor=%s Clock=%.2f FogEnd=%.0f Exposure=%.2f", Lighting.Brightness, tostring(Lighting.Ambient), tostring(Lighting.OutdoorAmbient), Lighting.ClockTime, Lighting.FogEnd, Lighting.ExposureCompensation))
+    for _, c in ipairs(Lighting:GetChildren()) do
+        add("  " .. c.ClassName .. " " .. c.Name)
+    end
+    return table.concat(out, "\n")
+end
+
+local reportStatus = ""
+local function exportReport()
+    local ok, text = pcall(buildReport)
+    if not ok then
+        reportStatus = "สร้างรายงานไม่สำเร็จ: " .. tostring(text)
+        return
+    end
+    local done = {}
+    if setclipboard then
+        if pcall(setclipboard, text) then
+            done[#done + 1] = "คัดลอกแล้ว"
+        end
+    end
+    if writefile then
+        if pcall(writefile, "IE_scan_report.txt", text) then
+            done[#done + 1] = "บันทึกไฟล์ IE_scan_report.txt"
+        end
+    end
+    if #done == 0 then
+        print(text)
+        reportStatus = "executor ไม่รองรับคลิปบอร์ด/ไฟล์ — พิมพ์ลง Console (F9) แล้ว"
+    else
+        reportStatus = table.concat(done, " + ")
+    end
+end
+
+------------------------------------------------------------------
+-- LIGHT: สว่างตลอด (กลับมาตรฐานเกม)
+------------------------------------------------------------------
+local LIGHT_PROPS = {
+    "Brightness", "Ambient", "OutdoorAmbient", "ClockTime", "FogStart", "FogEnd", "FogColor",
+    "GlobalShadows", "ExposureCompensation",
+}
+local STD = {
+    Brightness = 2,
+    Ambient = Color3.fromRGB(128, 128, 128),
+    OutdoorAmbient = Color3.fromRGB(128, 128, 128),
+    ClockTime = 14,
+    FogStart = 0,
+    FogEnd = 100000,
+    FogColor = Color3.fromRGB(192, 192, 192),
+    GlobalShadows = true,
+    ExposureCompensation = 0,
+}
+
+local gameLight = {} -- ค่าที่เกมตั้งไว้ล่าสุด (ไม่ใช่ค่าที่เราเขียนทับ)
+for _, p in ipairs(LIGHT_PROPS) do
+    gameLight[p] = Lighting[p]
+end
+local applyingLight = false
+for _, p in ipairs(LIGHT_PROPS) do
+    keep(Lighting:GetPropertyChangedSignal(p):Connect(function()
+        if not applyingLight then
+            gameLight[p] = Lighting[p]
+        end
+    end))
+end
+
+local baseline = { ok = false, v = nil, source = "ค่าสำรอง" }
+local function luma(c)
+    return c.R * 0.299 + c.G * 0.587 + c.B * 0.114
+end
+local function captureBaseline(force)
+    local v = {}
+    for k, val in pairs(gameLight) do
+        v[k] = val
+    end
+    local bright = v.Brightness >= 1 and luma(v.Ambient) >= 0.25
+    if force or bright then
+        baseline.ok = true
+        baseline.v = v
+        baseline.source = force and "จับด้วยมือ" or "จับตอนเริ่มสคริปต์"
+        return true
+    end
+    return false
+end
+captureBaseline(false)
+
+local atmSaved, ccSaved = {}, {}
+
+local function lightTarget()
+    local base = (baseline.ok and baseline.v) or STD
+    local L = math.clamp(CFG.LightPct / 100, 0, 1)
+    local white = Color3.new(1, 1, 1)
+    local t = {}
+    t.Brightness = math.max(base.Brightness, 2) + L
+    t.Ambient = base.Ambient:Lerp(white, L)
+    t.OutdoorAmbient = base.OutdoorAmbient:Lerp(white, L)
+    t.ClockTime = base.ClockTime
+    t.ExposureCompensation = math.min(base.ExposureCompensation + L * 0.6, 2)
+    t.GlobalShadows = base.GlobalShadows and (L < 0.85)
+    if CFG.NoFog then
+        t.FogStart = 0
+        t.FogEnd = math.max(base.FogEnd, 100000)
+    else
+        t.FogStart = base.FogStart
+        t.FogEnd = base.FogEnd
+    end
+    t.FogColor = base.FogColor
+    return t
+end
+
+local function lightApply()
+    local t = lightTarget()
+    applyingLight = true
+    for _, p in ipairs(LIGHT_PROPS) do
+        local v = t[p]
+        if v ~= nil and Lighting[p] ~= v then
+            pcall(function()
+                Lighting[p] = v
+            end)
+        end
+    end
+    if CFG.NoFog then
+        local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+        if atm then
+            if not atmSaved[atm] then
+                atmSaved[atm] = { Density = atm.Density, Haze = atm.Haze }
+            end
+            if atm.Density ~= 0 then
+                atm.Density = 0
+            end
+            if atm.Haze ~= 0 then
+                atm.Haze = 0
+            end
+        end
+    end
+    for _, c in ipairs(Lighting:GetChildren()) do
+        if c:IsA("ColorCorrectionEffect") and c.Brightness < 0 then
+            if ccSaved[c] == nil then
+                ccSaved[c] = c.Brightness
+            end
+            c.Brightness = 0
+        end
+    end
+    applyingLight = false
+end
+
+local function lightRestore()
+    applyingLight = true
+    for _, p in ipairs(LIGHT_PROPS) do
+        local v = gameLight[p]
+        if v ~= nil then
+            pcall(function()
+                Lighting[p] = v
+            end)
+        end
+    end
+    for atm, o in pairs(atmSaved) do
+        if atm.Parent then
+            atm.Density = o.Density
+            atm.Haze = o.Haze
+        end
+    end
+    atmSaved = {}
+    for c, b in pairs(ccSaved) do
+        if c.Parent then
+            c.Brightness = b
+        end
+    end
+    ccSaved = {}
+    applyingLight = false
+end
+
+pcall(function()
+    RunService:UnbindFromRenderStep("IE_LIGHT")
+end)
+RunService:BindToRenderStep("IE_LIGHT", Enum.RenderPriority.Last.Value, function()
+    if alive and CFG.Light then
+        pcall(lightApply)
+    end
+end)
+
+------------------------------------------------------------------
+-- GRAB: แตะ NPC เพื่อจับ ขยับ วาง/ล็อกตำแหน่ง
+------------------------------------------------------------------
+local grab = { model = nil, mode = "carry", placed = nil, last = nil, parts = {}, restore = nil }
+local grabStatus = "ปิดอยู่"
+
+local function boostSimRadius()
+    pcall(function()
+        if sethiddenproperty then
+            sethiddenproperty(LP, "SimulationRadius", 1e9)
+            sethiddenproperty(LP, "MaxSimulationRadius", 1e9)
+        end
+    end)
+end
+
+local function releaseGrab()
+    local r = grab.restore
+    if r and r.hum and r.hum.Parent then
+        pcall(function()
+            r.hum.WalkSpeed = r.ws
+            r.hum.PlatformStand = r.ps
+        end)
+    end
+    grab.model, grab.placed, grab.last, grab.restore = nil, nil, nil, nil
+    grab.parts = {}
+    grab.mode = "carry"
+end
+
+-- หา NPC (ไม่รวมผู้เล่น) จากชิ้นส่วนที่แตะโดน
+local function resolveNpc(inst)
+    local cur = inst
+    while cur and cur ~= workspace do
+        if cur:IsA("Model") and not isPlayerChar(cur) and cur ~= LP.Character then
+            if tracked[cur] then
+                return cur
+            end
+            if cur:FindFirstChildOfClass("Humanoid") then
+                return cur
+            end
+        end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+local function groundPoint(pos, ignore)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    local res = workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -60, 0), params)
+    return res and res.Position or pos
+end
+
+local function ignoreList()
+    local list = {}
+    if LP.Character then
+        list[#list + 1] = LP.Character
+    end
+    if grab.model then
+        list[#list + 1] = grab.model
+    end
+    return list
+end
+
+local function pickAt(screenPos)
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return nil, nil
+    end
+    local ray = cam:ScreenPointToRay(screenPos.X, screenPos.Y)
+    local ignore = ignoreList()
+    local dir = ray.Direction * CFG.GrabRange
+    for _ = 1, 8 do
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = ignore
+        local res = workspace:Raycast(ray.Origin, dir, params)
+        if not res then
+            return nil, nil
+        end
+        local npc = resolveNpc(res.Instance)
+        if npc then
+            return npc, res.Position
+        end
+        if res.Instance.Transparency >= 0.9 then
+            ignore[#ignore + 1] = res.Instance
+        else
+            return nil, res.Position
+        end
+    end
+    return nil, nil
+end
+
+local function startGrab(model)
+    if grab.model == model then
+        return
+    end
+    local root = rootOf(model)
+    local _, _, hrp = myParts()
+    if not root then
+        return
+    end
+    if hrp and (root.Position - hrp.Position).Magnitude > CFG.GrabRange then
+        grabStatus = "ไกลเกินระยะจับ"
+        return
+    end
+    releaseGrab()
+    grab.model = model
+    grab.mode = "carry"
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") then
+            grab.parts[#grab.parts + 1] = d
+        end
+    end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum and CFG.GrabFreezeAI then
+        grab.restore = { hum = hum, ws = hum.WalkSpeed, ps = hum.PlatformStand }
+        hum.WalkSpeed = 0
+        hum.PlatformStand = true
+    end
+    boostSimRadius()
+end
+
+local function placeAt(pos)
+    if not grab.model then
+        return
+    end
+    grab.mode = "placed"
+    grab.placed = groundPoint(pos, ignoreList())
+end
+
+local function dropHere()
+    if grab.model and grab.last then
+        grab.mode = "placed"
+        grab.placed = grab.last
+    end
+end
+
+local function holdStep()
+    local m = grab.model
+    if not m then
+        return
+    end
+    if not m.Parent then
+        releaseGrab()
+        return
+    end
+    local target
+    if grab.mode == "placed" and grab.placed then
+        target = grab.placed
+    else
+        local cam = workspace.CurrentCamera
+        if not cam then
+            return
+        end
+        local vp = cam.ViewportSize
+        local ray = cam:ViewportPointToRay(vp.X / 2, vp.Y / 2)
+        target = groundPoint(ray.Origin + ray.Direction * CFG.GrabDist, ignoreList())
+        grab.last = target
+    end
+    local ext = Vector3.new(0, 3, 0)
+    pcall(function()
+        ext = m:GetExtentsSize()
+    end)
+    local pivot = m:GetPivot()
+    m:PivotTo(CFrame.new(target + Vector3.new(0, ext.Y / 2, 0)) * pivot.Rotation)
+    for _, p in ipairs(grab.parts) do
+        if p.Parent and not p.Anchored then
+            p.AssemblyLinearVelocity = Vector3.zero
+            p.AssemblyAngularVelocity = Vector3.zero
+        end
+    end
+end
+
+local function grabStatusText()
+    if not CFG.Grab then
+        return "ปิดอยู่"
+    end
+    local m = grab.model
+    if not m then
+        return grabStatus ~= "ปิดอยู่" and grabStatus or "แตะที่ NPC เพื่อจับ"
+    end
+    local root = rootOf(m)
+    local own = "ไม่ทราบ"
+    if root then
+        local okO, isOwner = false, nil
+        if isnetworkowner then
+            okO, isOwner = pcall(isnetworkowner, root)
+        end
+        if okO then
+            own = isOwner and "เป็น owner ✓ (คนอื่นเห็นด้วย)" or "ไม่ใช่ owner (เห็นเฉพาะเครื่องเรา)"
+        elseif root.Anchored then
+            own = "Anchored (เห็นเฉพาะเครื่องเรา)"
+        end
+    end
+    return string.format("%s: %s · %s", grab.mode == "placed" and "ล็อกไว้" or "ถืออยู่", m.Name, own)
+end
+
+keep(UserInputService.InputBegan:Connect(function(input, processed)
+    if processed or not CFG.Grab then
+        return
+    end
+    local t = input.UserInputType
+    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then
+        return
+    end
+    local npc, hitPos = pickAt(input.Position)
+    if npc then
+        startGrab(npc)
+    elseif grab.model and CFG.GrabTapPlace and hitPos then
+        placeAt(hitPos)
+    end
+end))
+
+------------------------------------------------------------------
+-- MOVE: WalkSpeed / Jump
+------------------------------------------------------------------
+local moveHum, moveOrig = nil, nil
+local moveApplied = { speed = false, jump = false }
+
+local function moveStep()
+    local _, hum = myParts()
+    if not hum then
+        return
+    end
+    if hum ~= moveHum then
+        moveHum = hum
+        moveOrig = { ws = hum.WalkSpeed, up = hum.UseJumpPower, jp = hum.JumpPower, jh = hum.JumpHeight }
+        moveApplied = { speed = false, jump = false }
+    end
+    if CFG.SpeedOn then
+        if hum.WalkSpeed ~= CFG.WalkSpeed then
+            hum.WalkSpeed = CFG.WalkSpeed
+        end
+        moveApplied.speed = true
+    elseif moveApplied.speed then
+        hum.WalkSpeed = moveOrig.ws
+        moveApplied.speed = false
+    end
+    if CFG.JumpOn then
+        if not hum.UseJumpPower then
+            hum.UseJumpPower = true
+        end
+        if hum.JumpPower ~= CFG.JumpPower then
+            hum.JumpPower = CFG.JumpPower
+        end
+        moveApplied.jump = true
+    elseif moveApplied.jump then
+        hum.UseJumpPower = moveOrig.up
+        hum.JumpPower = moveOrig.jp
+        hum.JumpHeight = moveOrig.jh
+        moveApplied.jump = false
+    end
+end
+
+local function moveRestore()
+    local hum = moveHum
+    if hum and hum.Parent and moveOrig then
+        if moveApplied.speed then
+            hum.WalkSpeed = moveOrig.ws
+        end
+        if moveApplied.jump then
+            hum.UseJumpPower = moveOrig.up
+            hum.JumpPower = moveOrig.jp
+            hum.JumpHeight = moveOrig.jh
+        end
+    end
+end
+
+------------------------------------------------------------------
+-- UI
+------------------------------------------------------------------
+local C = {
+    bg = Color3.fromRGB(14, 16, 20),
+    panel2 = Color3.fromRGB(26, 30, 38),
+    stroke = Color3.fromRGB(70, 78, 92),
+    text = Color3.fromRGB(232, 236, 242),
+    dim = Color3.fromRGB(148, 156, 170),
+    accent = Color3.fromRGB(255, 120, 60),
+    green = Color3.fromRGB(70, 200, 110),
+    red = Color3.fromRGB(200, 70, 62),
+    bar = Color3.fromRGB(48, 54, 66),
+    white = Color3.fromRGB(255, 255, 255),
+}
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props or {}) do
+        o[k] = v
+    end
+    if parent then
+        o.Parent = parent
+    end
+    return o
+end
+
+local function corner(o, r)
+    return new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o)
+end
+
+local binders = {}
+local function bind(fn)
+    binders[#binders + 1] = fn
+    pcall(fn)
+end
+local function refreshAll()
+    for _, f in ipairs(binders) do
+        pcall(f)
+    end
+end
+
+local function setCfg(key, value)
+    if CFG[key] == value then
+        return
+    end
+    CFG[key] = value
+    if key == "Hazards" and value then
+        rescanAll()
+    elseif key == "Light" and not value then
+        lightRestore()
+    elseif key == "Grab" and not value then
+        releaseGrab()
+    end
+    needEval = true
+    refreshAll()
+    queueSave()
+end
+
+local gui = new("ScreenGui", {
+    Name = "IE_Toolkit",
+    ResetOnSpawn = false,
+    DisplayOrder = 100000,
+    IgnoreGuiInset = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+local parented = false
+pcall(function()
+    gui.Parent = guiParent
+    parented = gui.Parent ~= nil
+end)
+if not parented then
+    gui.Parent = LP:WaitForChild("PlayerGui")
+end
+
+local cam0 = workspace.CurrentCamera
+local vp = (cam0 and cam0.ViewportSize) or Vector2.new(800, 400)
+local PW = math.clamp(math.floor(vp.X * 0.46), 270, 360)
+local PH = math.clamp(math.floor(vp.Y * 0.86), 210, 480)
+local TH, TABH = 30, 28
+
+local panel = new("Frame", {
+    Name = "Panel",
+    Size = UDim2.fromOffset(PW, PH),
+    Position = UDim2.fromOffset(52, 8),
+    BackgroundColor3 = C.bg,
+    BackgroundTransparency = 0.04,
+    BorderSizePixel = 0,
+    Active = true,
+    ClipsDescendants = true,
+}, gui)
+corner(panel, 10)
+new("UIStroke", { Color = C.stroke, Thickness = 1.5 }, panel)
+
+local titleBar = new("Frame", {
+    Size = UDim2.new(1, 0, 0, TH),
+    BackgroundColor3 = Color3.fromRGB(34, 36, 44),
+    BorderSizePixel = 0,
+    Active = true,
+}, panel)
+new("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(10, 0),
+    Size = UDim2.new(1, -50, 1, 0),
+    Text = "Insane Elevator · Toolkit",
+    TextColor3 = C.text,
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+local collapseBtn = new("TextButton", {
+    AnchorPoint = Vector2.new(1, 0.5),
+    Position = UDim2.new(1, -6, 0.5, 0),
+    Size = UDim2.fromOffset(32, 22),
+    BackgroundColor3 = C.panel2,
+    Text = "-",
+    TextColor3 = C.text,
+    Font = Enum.Font.GothamBold,
+    TextSize = 16,
+    BorderSizePixel = 0,
+}, titleBar)
+corner(collapseBtn, 6)
+
+do
+    local dragging, dragInput, startInput, startPos = false, nil, nil, nil
+    keep(titleBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragInput = input
+            startInput = input.Position
+            startPos = panel.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end))
+    keep(UserInputService.InputChanged:Connect(function(input)
+        if not dragging or not dragInput then
+            return
+        end
+        local mouseMove = input.UserInputType == Enum.UserInputType.MouseMovement
+            and dragInput.UserInputType == Enum.UserInputType.MouseButton1
+        if mouseMove or input == dragInput then
+            local d = input.Position - startInput
+            local cam = workspace.CurrentCamera
+            local v = (cam and cam.ViewportSize) or Vector2.new(800, 400)
+            local x = math.clamp(startPos.X.Offset + d.X, 0, math.max(0, v.X - 70))
+            local y = math.clamp(startPos.Y.Offset + d.Y, 0, math.max(0, v.Y - TH - 10))
+            panel.Position = UDim2.fromOffset(x, y)
+        end
+    end))
+end
+
+local tabBar = new("Frame", {
+    Position = UDim2.fromOffset(0, TH),
+    Size = UDim2.new(1, 0, 0, TABH),
+    BackgroundColor3 = C.bg,
+    BorderSizePixel = 0,
+}, panel)
+local pages, tabBtns = {}, {}
+local pageHolder = new("Frame", {
+    Position = UDim2.fromOffset(0, TH + TABH),
+    Size = UDim2.new(1, 0, 1, -(TH + TABH)),
+    BackgroundTransparency = 1,
+}, panel)
+
+local function showPage(name)
+    for n, p in pairs(pages) do
+        p.Visible = (n == name)
+    end
+    for n, b in pairs(tabBtns) do
+        b.BackgroundColor3 = (n == name) and C.accent or C.panel2
+        b.TextColor3 = (n == name) and C.white or C.dim
+    end
+end
+
+local function makePage(name, label, index, total)
+    local b = new("TextButton", {
+        Position = UDim2.new((index - 1) / total, 3, 0, 2),
+        Size = UDim2.new(1 / total, -6, 1, -4),
+        BackgroundColor3 = C.panel2,
+        Text = label,
+        TextColor3 = C.dim,
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        BorderSizePixel = 0,
+    }, tabBar)
+    corner(b, 6)
+    tabBtns[name] = b
+    local page = new("ScrollingFrame", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 4,
+        ScrollBarImageColor3 = C.dim,
+        CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        ElasticBehavior = Enum.ElasticBehavior.Never,
+        Visible = false,
+    }, pageHolder)
+    new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+    new("UIPadding", {
+        PaddingLeft = UDim.new(0, 6),
+        PaddingRight = UDim.new(0, 10),
+        PaddingTop = UDim.new(0, 6),
+        PaddingBottom = UDim.new(0, 10),
+    }, page)
+    pages[name] = page
+    keep(b.Activated:Connect(function()
+        showPage(name)
+    end))
+    return page
+end
+
+local pageEsp = makePage("esp", "ESP", 1, 4)
+local pageLight = makePage("light", "แสง", 2, 4)
+local pageGrab = makePage("grab", "จับ NPC", 3, 4)
+local pageMove = makePage("move", "เดิน/กระโดด", 4, 4)
+
+local collapsed = false
+keep(collapseBtn.Activated:Connect(function()
+    collapsed = not collapsed
+    tabBar.Visible = not collapsed
+    pageHolder.Visible = not collapsed
+    collapseBtn.Text = collapsed and "+" or "-"
+    panel.Size = UDim2.fromOffset(PW, collapsed and TH or PH)
+end))
+
+local function makeHeader(page, text, order)
+    return new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 18),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = C.accent,
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        LayoutOrder = order,
+    }, page)
+end
+
+local function makeNote(page, text, order, color)
+    return new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = color or C.dim,
+        Font = Enum.Font.Gotham,
+        TextSize = 11,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        LayoutOrder = order,
+    }, page)
+end
+
+local function makeToggle(page, text, key, order)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 34),
+        BackgroundColor3 = C.panel2,
+        BorderSizePixel = 0,
+        LayoutOrder = order,
+    }, page)
+    corner(row, 8)
+    new("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(1, -70, 1, 0),
+        Text = text,
+        TextColor3 = C.text,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local btn = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -8, 0.5, 0),
+        Size = UDim2.fromOffset(50, 24),
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextColor3 = C.white,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+    }, row)
+    new("UICorner", { CornerRadius = UDim.new(1, 0) }, btn)
+    bind(function()
+        local on = CFG[key]
+        btn.Text = on and "ON" or "OFF"
+        btn.BackgroundColor3 = on and C.green or C.red
+    end)
+    keep(btn.Activated:Connect(function()
+        setCfg(key, not CFG[key])
+    end))
+    return row
+end
+
+local function makeSlider(page, text, key, minV, maxV, step, fmt, order)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 54),
+        BackgroundColor3 = C.panel2,
+        BorderSizePixel = 0,
+        LayoutOrder = order,
+    }, page)
+    corner(row, 8)
+    new("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(10, 3),
+        Size = UDim2.new(1, -100, 0, 20),
+        Text = text,
+        TextColor3 = C.text,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local valLbl = new("TextLabel", {
+        AnchorPoint = Vector2.new(1, 0),
+        BackgroundTransparency = 1,
+        Position = UDim2.new(1, -10, 0, 3),
+        Size = UDim2.fromOffset(86, 20),
+        Text = "",
+        TextColor3 = C.accent,
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, row)
+    local minus = new("TextButton", {
+        Position = UDim2.fromOffset(6, 25),
+        Size = UDim2.fromOffset(30, 24),
+        BackgroundColor3 = C.bg,
+        Text = "-",
+        TextColor3 = C.text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 16,
+        BorderSizePixel = 0,
+    }, row)
+    corner(minus, 6)
+    local plus = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -6, 0, 25),
+        Size = UDim2.fromOffset(30, 24),
+        BackgroundColor3 = C.bg,
+        Text = "+",
+        TextColor3 = C.text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 16,
+        BorderSizePixel = 0,
+    }, row)
+    corner(plus, 6)
+    local bar = new("Frame", {
+        Position = UDim2.new(0, 46, 0, 33),
+        Size = UDim2.new(1, -92, 0, 8),
+        BackgroundColor3 = C.bar,
+        BorderSizePixel = 0,
+    }, row)
+    corner(bar, 4)
+    local fill = new("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.accent, BorderSizePixel = 0 }, bar)
+    corner(fill, 4)
+    local knob = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0, 0, 0.5, 0),
+        Size = UDim2.fromOffset(16, 16),
+        BackgroundColor3 = C.white,
+        BorderSizePixel = 0,
+    }, bar)
+    new("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+    local hit = new("TextButton", {
+        Position = UDim2.new(0, -6, 0, -10),
+        Size = UDim2.new(1, 12, 1, 20),
+        BackgroundTransparency = 1,
+        Text = "",
+    }, bar)
+
+    local function snap(v)
+        v = math.clamp(v, minV, maxV)
+        v = math.floor(v / step + 0.5) * step
+        return math.clamp(v, minV, maxV)
+    end
+    bind(function()
+        local v = CFG[key]
+        local t = math.clamp((v - minV) / (maxV - minV), 0, 1)
+        fill.Size = UDim2.new(t, 0, 1, 0)
+        knob.Position = UDim2.new(t, 0, 0.5, 0)
+        valLbl.Text = string.format(fmt, v)
+    end)
+    keep(minus.Activated:Connect(function()
+        setCfg(key, snap(CFG[key] - step))
+    end))
+    keep(plus.Activated:Connect(function()
+        setCfg(key, snap(CFG[key] + step))
+    end))
+
+    local dragging, dragInput = false, nil
+    local function applyX(x)
+        local t = (x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1)
+        setCfg(key, snap(minV + math.clamp(t, 0, 1) * (maxV - minV)))
+    end
+    keep(hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragInput = input
+            page.ScrollingEnabled = false
+            applyX(input.Position.X)
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    page.ScrollingEnabled = true
+                end
+            end)
+        end
+    end))
+    keep(UserInputService.InputChanged:Connect(function(input)
+        if not dragging or not dragInput then
+            return
+        end
+        local mouseMove = input.UserInputType == Enum.UserInputType.MouseMovement
+            and dragInput.UserInputType == Enum.UserInputType.MouseButton1
+        if mouseMove or input == dragInput then
+            applyX(input.Position.X)
+        end
+    end))
+    return row
+end
+
+local function makeButtonRow(page, labels, callbacks, order)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 34),
+        BackgroundTransparency = 1,
+        LayoutOrder = order,
+    }, page)
+    local n = #labels
+    for i, text in ipairs(labels) do
+        local b = new("TextButton", {
+            Position = UDim2.new((i - 1) / n, 2, 0, 0),
+            Size = UDim2.new(1 / n, -4, 1, 0),
+            BackgroundColor3 = C.panel2,
+            Text = text,
+            TextColor3 = C.text,
+            Font = Enum.Font.GothamBold,
+            TextSize = 12,
+            TextWrapped = true,
+            BorderSizePixel = 0,
+        }, row)
+        corner(b, 8)
+        new("UIStroke", { Color = C.stroke, Thickness = 1 }, b)
+        keep(b.Activated:Connect(callbacks[i]))
+    end
+    return row
+end
+
+------------------------------------------------------------------
+-- หน้า ESP
+------------------------------------------------------------------
+makeToggle(pageEsp, "เปิด ESP (NPC ที่ทำดาเมจได้)", "ESP", 1)
+local espLbl = makeNote(pageEsp, "สถานะ: -", 2, C.text)
+makeToggle(pageEsp, "ไฮไลต์ตัว NPC", "ESPHighlight", 3)
+makeToggle(pageEsp, "ป้ายชื่อ + ระยะ", "ESPLabel", 4)
+makeSlider(pageEsp, "ความไวการตรวจจับ (ต่ำ=เห็นเยอะ)", "Sensitivity", 2, 10, 1, "%d", 5)
+makeSlider(pageEsp, "ระยะแสดง (studs)", "ESPRange", 50, 1000, 10, "%d", 6)
+makeToggle(pageEsp, "ซ่อนในล็อบบี้", "HideLobby", 7)
+makeToggle(pageEsp, "รวมกับดัก/พื้นที่อันตราย (ทดลอง)", "Hazards", 8)
+makeButtonRow(pageEsp, { "คัดลอกรายงานสแกน" }, {
+    function()
+        exportReport()
+        refreshAll()
+    end,
+}, 9)
+local reportLbl = makeNote(pageEsp, "", 10, C.green)
+makeNote(pageEsp, "สี: แดง=มั่นใจสูง · ส้ม=ปานกลาง · เหลือง=น่าสงสัย\nแท็ก: HUM=มี Humanoid · NPC=ชื่อ Humanoid แบบ NPC · KEY=ชื่อเข้าข่าย · DMG=มีค่า Damage · TCH=มี TouchInterest · MOV=เคลื่อนที่ · ANM=AnimationController · HAZ=พื้นที่อันตราย", 11)
+makeNote(pageEsp, "ตรวจจากสัญญาณฝั่งเรา (ไม่เห็นโค้ดเซิร์ฟเวอร์) ถ้าชั้นไหนไม่ขึ้น/ขึ้นเกิน ลดหรือเพิ่ม 'ความไว' แล้วกดคัดลอกรายงานส่งให้ผมปรับให้ตรงเกม", 12)
+bind(function()
+    if not CFG.ESP then
+        espLbl.Text = "สถานะ: ปิดอยู่"
+    elseif espState.count == 0 then
+        espLbl.Text = "สถานะ: ไม่พบ NPC อันตรายในระยะ"
+    else
+        espLbl.Text = string.format("สถานะ: พบ %d · ใกล้สุด %s (%dm)", espState.count, tostring(espState.nearestName), math.floor(espState.nearestDist or 0))
+    end
+    reportLbl.Text = reportStatus
+end)
+
+------------------------------------------------------------------
+-- หน้า แสง
+------------------------------------------------------------------
+makeToggle(pageLight, "สว่างตลอด (ไม่ให้มืด)", "Light", 1)
+makeSlider(pageLight, "ระดับ (0% = มาตรฐานเกม)", "LightPct", 0, 100, 5, "%d%%", 2)
+makeButtonRow(pageLight, { "มาตรฐาน", "สว่าง", "จัดมาก" }, {
+    function()
+        setCfg("LightPct", 0)
+    end,
+    function()
+        setCfg("LightPct", 50)
+    end,
+    function()
+        setCfg("LightPct", 100)
+    end,
+}, 3)
+makeToggle(pageLight, "ลบหมอก/Atmosphere", "NoFog", 4)
+makeButtonRow(pageLight, { "จับค่ามาตรฐานจากเกมตอนนี้" }, {
+    function()
+        captureBaseline(true)
+        refreshAll()
+    end,
+}, 5)
+local lightLbl = makeNote(pageLight, "", 6, C.text)
+makeNote(pageLight, "0% = ค่าแสงปกติของเกม (จับไว้ตอนเริ่มสคริปต์ ถ้าเริ่มตอนมืดจะใช้ค่าสำรองแทน) · ถ้าชั้นไหนยังมืด เพิ่มระดับ · ปุ่ม 'จับค่า' ใช้ตอนอยู่ในที่ที่สว่างปกติ (เช่นล็อบบี้)", 7)
+bind(function()
+    if baseline.ok and baseline.v then
+        lightLbl.Text = string.format("มาตรฐาน: %s · Brightness %.1f · Ambient %d", baseline.source, baseline.v.Brightness, math.floor(luma(baseline.v.Ambient) * 255 + 0.5))
+    else
+        lightLbl.Text = "มาตรฐาน: ค่าสำรอง (ตอนเริ่มสคริปต์มืดเกิน)"
+    end
+end)
+
+------------------------------------------------------------------
+-- หน้า จับ NPC
+------------------------------------------------------------------
+makeToggle(pageGrab, "โหมดจับ NPC (แตะที่ตัว NPC)", "Grab", 1)
+local grabLbl = makeNote(pageGrab, "สถานะ: ปิดอยู่", 2, C.text)
+makeButtonRow(pageGrab, { "วางล็อกตรงนี้", "ปล่อย" }, {
+    function()
+        dropHere()
+    end,
+    function()
+        releaseGrab()
+    end,
+}, 3)
+makeSlider(pageGrab, "ระยะถือหน้าจอ (studs)", "GrabDist", 4, 40, 1, "%d", 4)
+makeSlider(pageGrab, "ระยะจับสูงสุด (studs)", "GrabRange", 20, 300, 10, "%d", 5)
+makeToggle(pageGrab, "แตะพื้นเพื่อย้าย NPC ไปจุดนั้น", "GrabTapPlace", 6)
+makeToggle(pageGrab, "หยุด AI ตัวที่จับ (เดิน=0)", "GrabFreezeAI", 7)
+makeNote(pageGrab, "วิธีใช้: เปิดโหมด → แตะที่ NPC เพื่อจับ → NPC จะลอยตามกลางจอ (หมุนกล้องเพื่อขยับ) → แตะพื้นเพื่อวางตรงจุดนั้น หรือกด 'วางล็อกตรงนี้' / 'ปล่อย'", 8)
+makeNote(pageGrab, "ผลจริงขึ้นกับสิทธิ์ควบคุมฟิสิกส์ (network owner): ถ้าเป็น owner คนอื่นเห็นตามด้วย ถ้า NPC ถูกเซิร์ฟเวอร์ควบคุม/Anchored จะเห็นการขยับเฉพาะบนเครื่องเรา (ไม่ได้กันดาเมจจริง) ดูบรรทัดสถานะด้านบน · จับได้เฉพาะ NPC ไม่รวมผู้เล่น", 9)
+bind(function()
+    grabLbl.Text = "สถานะ: " .. grabStatusText()
+end)
+
+------------------------------------------------------------------
+-- หน้า เดิน/กระโดด
+------------------------------------------------------------------
+makeToggle(pageMove, "ปรับความเร็วเดิน", "SpeedOn", 1)
+makeSlider(pageMove, "WalkSpeed", "WalkSpeed", 8, 150, 1, "%d", 2)
+makeToggle(pageMove, "ปรับแรงกระโดด", "JumpOn", 3)
+makeSlider(pageMove, "JumpPower", "JumpPower", 30, 250, 5, "%d", 4)
+makeButtonRow(pageMove, { "ปิดทั้งสอง (กลับค่าเดิม)" }, {
+    function()
+        setCfg("SpeedOn", false)
+        setCfg("JumpOn", false)
+    end,
+}, 5)
+makeNote(pageMove, "ค่าเดิมของเกมถูกจำไว้และคืนให้เมื่อปิด · เกมอาจมีระบบตรวจความเร็วฝั่งเซิร์ฟเวอร์ ค่าสูงมากเสี่ยงโดนเตะ/แบน", 6)
+
+------------------------------------------------------------------
+-- ปุ่มลัดบนจอ (มือถือ)
+------------------------------------------------------------------
+local function quickBtn(text, y, getOn, onTap)
+    local b = new("TextButton", {
+        Size = UDim2.fromOffset(38, 38),
+        Position = UDim2.fromOffset(8, y),
+        BackgroundColor3 = C.bg,
+        BackgroundTransparency = 0.08,
+        Text = text,
+        TextColor3 = C.dim,
+        Font = Enum.Font.GothamBold,
+        TextSize = 10,
+        BorderSizePixel = 0,
+    }, gui)
+    new("UICorner", { CornerRadius = UDim.new(1, 0) }, b)
+    local st = new("UIStroke", { Color = C.stroke, Thickness = 2 }, b)
+    if getOn then
+        bind(function()
+            local on = getOn()
+            st.Color = on and C.green or C.stroke
+            b.TextColor3 = on and C.green or C.dim
+        end)
+    end
+    keep(b.Activated:Connect(onTap))
+    return b
+end
+
+quickBtn("UI", 8, nil, function()
+    panel.Visible = not panel.Visible
+end)
+quickBtn("ESP", 52, function()
+    return CFG.ESP
+end, function()
+    setCfg("ESP", not CFG.ESP)
+end)
+quickBtn("LIT", 96, function()
+    return CFG.Light
+end, function()
+    setCfg("Light", not CFG.Light)
+end)
+quickBtn("GRB", 140, function()
+    return CFG.Grab
+end, function()
+    setCfg("Grab", not CFG.Grab)
+end)
+quickBtn("SPD", 184, function()
+    return CFG.SpeedOn or CFG.JumpOn
+end, function()
+    local target = not (CFG.SpeedOn or CFG.JumpOn)
+    setCfg("SpeedOn", target)
+    setCfg("JumpOn", target)
+end)
+
+showPage("esp")
+
+------------------------------------------------------------------
+-- DISCOVERY + MAIN LOOP
+------------------------------------------------------------------
+keep(workspace.DescendantAdded:Connect(function(d)
+    pcall(consider, d)
+end))
+rescanAll()
+
+local warned = false
+local evalAcc = 0
+keep(RunService.RenderStepped:Connect(function()
+    if alive then
+        pcall(holdStep)
+    end
+end))
+keep(RunService.Heartbeat:Connect(function(dt)
+    if not alive then
+        return
+    end
+    local okM, errM = pcall(moveStep)
+    if not okM and not warned then
+        warned = true
+        warn("[IE-Toolkit] moveStep error: " .. tostring(errM))
+    end
+    evalAcc = evalAcc + dt
+    if needEval or evalAcc >= 0.3 then
+        evalAcc = 0
+        needEval = false
+        local ok, err = pcall(evaluateAll)
+        if not ok and not warned then
+            warned = true
+            warn("[IE-Toolkit] ESP error: " .. tostring(err))
+        end
+        refreshAll()
+    end
+end))
+
+------------------------------------------------------------------
+-- CLEANUP
+------------------------------------------------------------------
+cleanup = function()
+    alive = false
+    for _, c in ipairs(conns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    conns = {}
+    pcall(function()
+        RunService:UnbindFromRenderStep("IE_LIGHT")
+    end)
+    pcall(releaseGrab)
+    pcall(moveRestore)
+    pcall(lightRestore)
+    for inst in pairs(tracked) do
+        untrack(inst)
+    end
+    pcall(function()
+        espFolder:Destroy()
+    end)
+    pcall(function()
+        gui:Destroy()
+    end)
+    if env.__IE_TOOLKIT_CLEANUP == cleanup then
+        env.__IE_TOOLKIT_CLEANUP = nil
+    end
+end
+env.__IE_TOOLKIT_CLEANUP = cleanup
+
+makeButtonRow(pageMove, { "ปิดสคริปต์ (Unload)" }, {
+    function()
+        cleanup()
+    end,
+}, 99)
+
+print("[IE-Toolkit] โหลดแล้ว · ปุ่ม UI/ESP/LIT/GRB/SPD ที่ขอบซ้ายจอ")
